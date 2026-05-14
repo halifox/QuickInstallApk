@@ -1,0 +1,27 @@
+# Build directories
+cmake-build-*/
+build/
+out/
+
+# IDE
+.idea/
+.vs/
+.vscode/
+
+# Compiled files
+*.dll
+*.exe
+*.obj
+*.o
+*.lib
+*.exp
+*.pdb
+*.ilk
+
+# ADB tools (user should download separately)
+adb/*.exe
+adb/*.dll
+
+# Windows
+Thumbs.db
+Desktop.ini
