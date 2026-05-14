@@ -5,15 +5,25 @@
 
 #pragma comment(lib, "shlwapi.lib")
 
-ShellExt::ShellExt() : m_refCount(1), m_firstCmdId(0) {
+ShellExt::ShellExt() : m_refCount(1), m_firstCmdId(0), m_subMenu(nullptr), m_queryThread(nullptr), m_queryComplete(false) {
+    InitializeCriticalSection(&m_cs);
 }
 
 ShellExt::~ShellExt() noexcept {
+    if (m_queryThread) {
+        WaitForSingleObject(m_queryThread, INFINITE);
+        CloseHandle(m_queryThread);
+    }
+    if (m_subMenu) {
+        DestroyMenu(m_subMenu);
+    }
+    DeleteCriticalSection(&m_cs);
 }
 
 STDMETHODIMP ShellExt::QueryInterface(REFIID riid, void** ppv) {
-    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IContextMenu))
-        *ppv = static_cast<IContextMenu*>(this);
+    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IContextMenu) ||
+        IsEqualIID(riid, IID_IContextMenu2) || IsEqualIID(riid, IID_IContextMenu3))
+        *ppv = static_cast<IContextMenu3*>(this);
     else if (IsEqualIID(riid, IID_IShellExtInit))
         *ppv = static_cast<IShellExtInit*>(this);
     else {
@@ -57,28 +67,20 @@ STDMETHODIMP ShellExt::QueryContextMenu(HMENU hmenu, UINT indexMenu, UINT idCmdF
     if (uFlags & CMF_DEFAULTONLY) return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
 
     m_firstCmdId = idCmdFirst;
-    m_devices = GetConnectedDevices();
+    m_subMenu = CreatePopupMenu();
 
-    HMENU sub = CreatePopupMenu();
-    if (m_devices.empty()) {
-        InsertMenuW(sub, 0, MF_STRING | MF_GRAYED, idCmdFirst, L"No device connected");
-    } else {
-        for (size_t i = 0; i < m_devices.size(); i++) {
-            std::wstring txt = m_devices[i].name;
-            if (!m_devices[i].model.empty() && m_devices[i].model != m_devices[i].name)
-                txt += L" (" + m_devices[i].model + L")";
-            InsertMenuW(sub, i, MF_STRING, idCmdFirst + i, txt.c_str());
-        }
-    }
+    InsertMenuW(m_subMenu, 0, MF_STRING | MF_GRAYED, idCmdFirst, L"正在检测设备...");
 
     MENUITEMINFOW mii = { sizeof(mii) };
     mii.fMask = MIIM_SUBMENU | MIIM_STRING | MIIM_ID;
-    mii.wID = idCmdFirst + m_devices.size();
-    mii.hSubMenu = sub;
+    mii.wID = idCmdFirst;
+    mii.hSubMenu = m_subMenu;
     mii.dwTypeData = (LPWSTR)L"Install to Android device";
     InsertMenuItemW(hmenu, indexMenu, TRUE, &mii);
 
-    return MAKE_HRESULT(SEVERITY_SUCCESS, 0, m_devices.size() + 1);
+    StartDeviceQuery();
+
+    return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 1);
 }
 
 namespace {
@@ -121,4 +123,62 @@ STDMETHODIMP ShellExt::GetCommandString(UINT_PTR idCmd, UINT uType, UINT* pReser
         return E_INVALIDARG;
     }
     return S_OK;
+}
+
+STDMETHODIMP ShellExt::HandleMenuMsg(UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    LRESULT lres;
+    return HandleMenuMsg2(uMsg, wParam, lParam, &lres);
+}
+
+STDMETHODIMP ShellExt::HandleMenuMsg2(UINT uMsg, WPARAM wParam, LPARAM lParam, LRESULT* plResult) {
+    if (plResult) *plResult = 0;
+
+    if (uMsg == WM_INITMENUPOPUP) {
+        HMENU hMenu = (HMENU)wParam;
+        if (hMenu == m_subMenu) {
+            PopulateDeviceMenu();
+        }
+    }
+
+    return S_OK;
+}
+
+void ShellExt::StartDeviceQuery() {
+    m_queryComplete = false;
+    m_queryThread = CreateThread(nullptr, 0, QueryDevicesThread, this, 0, nullptr);
+}
+
+DWORD WINAPI ShellExt::QueryDevicesThread(LPVOID param) {
+    ShellExt* pThis = (ShellExt*)param;
+    std::vector<AdbDevice> devices = GetConnectedDevices();
+
+    EnterCriticalSection(&pThis->m_cs);
+    pThis->m_devices = devices;
+    pThis->m_queryComplete = true;
+    LeaveCriticalSection(&pThis->m_cs);
+
+    return 0;
+}
+
+void ShellExt::PopulateDeviceMenu() {
+    EnterCriticalSection(&m_cs);
+
+    while (GetMenuItemCount(m_subMenu) > 0) {
+        RemoveMenu(m_subMenu, 0, MF_BYPOSITION);
+    }
+
+    if (!m_queryComplete) {
+        InsertMenuW(m_subMenu, 0, MF_STRING | MF_GRAYED, m_firstCmdId, L"正在检测设备...");
+    } else if (m_devices.empty()) {
+        InsertMenuW(m_subMenu, 0, MF_STRING | MF_GRAYED, m_firstCmdId, L"No device connected");
+    } else {
+        for (size_t i = 0; i < m_devices.size(); i++) {
+            std::wstring txt = m_devices[i].name;
+            if (!m_devices[i].model.empty() && m_devices[i].model != m_devices[i].name)
+                txt += L" (" + m_devices[i].model + L")";
+            InsertMenuW(m_subMenu, i, MF_STRING, m_firstCmdId + i, txt.c_str());
+        }
+    }
+
+    LeaveCriticalSection(&m_cs);
 }
